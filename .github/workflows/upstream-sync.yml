@@ -4,7 +4,8 @@
 # `sync/resolve-bp-sunnypilot` (`opendbc_repo` at the ford-op/opendbc commit that has the pin) and opens a resolve PR.
 # A real conflict waits for a maintainer, who pushes a resolve to that branch: the job never rebuilds or merges a branch
 # that carries someone's commits. The job merges the sync PR or its own resolve PR (a merge commit) on green unless the
-# review's first line is "Do not merge", or the review is missing and files both sides changed. It never force-pushes:
+# review's first line is "Do not merge", or the review is missing and files both sides changed; a failed required check
+# holds the PR too (`sync-hold`, until a person merges it or the next run finds the cause gone). It never force-pushes:
 # if `sunnypilot-clean` is not a fast-forward of upstream it stops and opens an issue. The logic is in .github/bp_sync.py,
 # tested by openpilot/selfdrive/test/test_bp_sync.py.
 #
@@ -56,6 +57,7 @@ jobs:
       head: ${{ steps.run.outputs.head }}
       integration: ${{ steps.run.outputs.integration }}
       overlap: ${{ steps.run.outputs.overlap }}
+      resolve_head: ${{ steps.run.outputs.resolve_head }}
       review: ${{ steps.run.outputs.review }}
     steps:
     # GITHUB_TOKEN can't be used: pushes and PRs made with it don't start CI. The bluepilot-sync App's PRs run CI normally.
@@ -103,9 +105,16 @@ jobs:
         set -euo pipefail
         python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md > "$RUNNER_TEMP/prompt.md"
         npm install -g --silent @anthropic-ai/claude-code
+        # --no-index would let git diff read any file on the runner
         claude -p "$(cat "$RUNNER_TEMP/prompt.md")" --max-turns 40 \
-          --allowedTools "Bash(git diff:*),Bash(git log:*),Bash(git show:*)" < /dev/null > "$RUNNER_TEMP/review.md"
+          --allowedTools "Bash(git diff:*),Bash(git log:*),Bash(git show:*)" --disallowedTools "Bash(git diff --no-index:*)" \
+          < /dev/null > "$RUNNER_TEMP/review.md"
         [ -s "$RUNNER_TEMP/review.md" ] || { echo "::error::the review came back empty"; exit 1; }
+        # the text leaves this job and gets posted: never with the review token in it
+        if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review.md"; then
+          echo "::error::the review holds the review token; not posting it"
+          exit 1
+        fi
     - uses: actions/upload-artifact@v7
       with:
         name: review
@@ -140,7 +149,8 @@ jobs:
         GH_TOKEN: ${{ steps.app.outputs.token }}
         REVIEW: ${{ needs.sync.outputs.review }}
       run: python3 .github/bp_sync.py post "$RUNNER_TEMP/review/review.md"
-    # only on a nightly run (a review request or an opened PR sets no pr): a failed check or a timeout leaves the PR open with a warning
+    # only on a nightly run (a review request or an opened PR sets no pr): a failed check holds the PR (sync-hold), a timeout
+    # leaves it for the next run; the job stays green either way
     - name: Merge on green
       if: needs.sync.outputs.pr != ''
       env:
@@ -150,4 +160,5 @@ jobs:
         HEAD: ${{ needs.sync.outputs.head }}
         INTEGRATION: ${{ needs.sync.outputs.integration }}
         OVERLAP: ${{ needs.sync.outputs.overlap }}
+        RESOLVE_HEAD: ${{ needs.sync.outputs.resolve_head }}  # the resolve branch as the sync job saw it ("" = none)
       run: python3 .github/bp_sync.py merge

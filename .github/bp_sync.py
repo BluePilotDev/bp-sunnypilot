@@ -7,7 +7,7 @@ U = sunnypilot master (fast-forwarded onto `sunnypilot-clean`), I = the `bp-sunn
 and opens a resolve PR. A real conflict waits for a maintainer, who pushes a resolve to the same branch; the job never
 rebuilds or merges a branch that carries someone's commits, and merges a resolve only when its content is exactly the merge the
 job computes. A PR the job may merge merges on green unless the review says "Do not merge" (or the review is missing and files
-overlap).
+overlap); a required check that fails holds it as well.
 usage: bp_sync.py sync | request | review-prompt <prompt file> | post <review file> | merge   (env: see upstream-sync.yml)
 `request` serves both a review request comment and a resolve PR being opened."""
 import json
@@ -242,8 +242,9 @@ def pr_body(s: Summary) -> str:
                  + "so the job can build the resolve.")
   if s.merge:
     top.append("The job merges this with a merge commit once the required checks pass, unless the review's first line is "
-               + '"Do not merge" (or the review is missing and files both sides changed). Files both sides changed are listed and '
-               + "reviewed; they don't hold the merge.")
+               + '"Do not merge" (or the review is missing and files both sides changed). A failed required check '
+               + "holds it (`sync-hold`) until it is fixed or merged by hand. Files both sides changed are listed and reviewed; "
+               + "they don't hold the merge.")
   how = []
   if others:
     point = f"git update-index --cacheinfo 160000,{s.target},opendbc_repo" if s.target else \
@@ -312,6 +313,13 @@ def remote_branch(git: Git, branch: str) -> str | None:
   return git("rev-parse", f"origin/{branch}")
 
 
+def remote_head(branch: str) -> str:
+  """A branch's head on GitHub right now, "" when it doesn't exist (no clone needed)."""
+  ref = f"refs/heads/{branch}"
+  out = subprocess.run(["git", "ls-remote", f"https://github.com/{REPO}.git", ref], check=True, stdout=subprocess.PIPE, text=True).stdout
+  return next((line.split("\t")[0] for line in out.splitlines() if line.split("\t")[1] == ref), "")
+
+
 def open_pr(head: str) -> str:
   """The open PR from this repo's own branch into the integration branch (never a fork's branch with the same name)."""
   return gh("pr", "list", "-R", REPO, "--head", head, "--base", INTEGRATION, "--state", "open", "--limit", "100", "--json", "number,isCrossRepository",
@@ -332,14 +340,20 @@ def upsert_pr(head: str, title: str, body: str) -> str:
   return gh("pr", "create", "-R", REPO, "--head", head, "--base", INTEGRATION, "--title", title, "--body", body).rsplit("/", 1)[-1]
 
 
-def set_label(pr: str, label: str, on: bool) -> None:
-  """A PR that waits for a person carries the label and is assigned to SYNC_ASSIGNEES; the label goes when it no longer waits."""
+def set_label(pr: str, label: str, on: bool, why: str = "") -> None:
+  """A PR that waits for a person carries the label and is assigned to SYNC_ASSIGNEES; the label goes when it no longer waits.
+  why: said once in a comment when the label is added."""
   has = label in gh("pr", "view", pr, "-R", REPO, "--json", "labels", "-q", ".labels[].name").splitlines()
   if on and not has:
     gh("label", "create", label, "-R", REPO, "--force", "--color", "D93F0B",
        "--description", "A sync PR that waits for a maintainer (ford-op/bp-sunnypilot#76)")
     who = [a.strip() for a in os.environ.get("SYNC_ASSIGNEES", "").split(",") if a.strip()]
     gh("pr", "edit", pr, "-R", REPO, "--add-label", label, *[a for w in who for a in ("--add-assignee", w)])
+    if why:
+      gh("pr", "comment", pr, "-R", REPO, "--body",
+         f"Held: {why}. The job won't merge this PR on its own; the checks still run. To release it, merge it by hand with a "
+         + "merge commit (never squash or rebase), or remove the cause (a fresh review, a rerun of the failed check): the next "
+         + "nightly run then merges it on green.")
   elif has and not on:
     gh("pr", "edit", pr, "-R", REPO, "--remove-label", label)
 
@@ -507,15 +521,15 @@ def sync(git: Git | None = None) -> int:
   set_label(sync_pr, CONFLICT, any(c != "opendbc_repo" for c in pl.conflicts) or (pl.hand and not resolve_pr))
   print(f"sync PR #{sync_pr}" + (f", resolve PR #{resolve_pr}" if resolve_pr else ""))
 
-  # the PR the job may merge: its own resolve only when the content is exactly this run's merge, and never next to a hand resolve
-  if pl.resolve and job_result(git, pl.commit, integration, up, target):
-    on, head = resolve_pr, pl.commit
-    output(pr=on, head=head, integration=integration, overlap="yes" if inputs["overlap"] else "")
-  elif sync_merges:
-    on, head = sync_pr, up
-    output(pr=on, head=head, integration=integration, overlap="yes" if inputs["overlap"] else "")
-  else:
-    on, head = sync_pr, up
+  # the PR the job may merge: its own resolve only when the content is exactly this run's merge, and never next to a hand resolve.
+  # The merge step merges nothing if bp-sunnypilot or the resolve branch moved from what this run saw.
+  candidate = resolve_pr if pl.resolve and job_result(git, pl.commit, integration, up, target) else sync_pr if sync_merges else ""
+  on, head = (resolve_pr, pl.commit) if candidate and candidate == resolve_pr else (sync_pr, up)
+  if candidate:
+    output(pr=on, head=head, integration=integration, overlap="yes" if inputs["overlap"] else "",
+           resolve_head=pl.commit if pl.resolve else branch or "")
+  for other in {sync_pr, resolve_pr} - {candidate, ""}:  # a hold from an earlier run no longer applies to a PR not up for merging
+    set_label(other, HOLD, False)
   # one review per run: a hand resolve PR nobody reviewed yet first (the review at open normally covers it), else the PR above
   if pl.hand and resolve_pr and branch and not bot_reviews(resolve_pr):
     merged_up = git("merge-base", branch, up)  # the mirror commit it merged
@@ -588,21 +602,36 @@ def post(path: str) -> int:
 
 
 def merge() -> int:
-  """Merge the PR the sync step picked on green, unless the review holds it (sync-hold). Deletes the resolve branch after."""
+  """Merge the PR the sync step picked on green, unless something holds it (sync-hold). Deletes the resolve branch after."""
   pr, head, integration, has_overlap = os.environ["PR"], os.environ["HEAD"], os.environ["INTEGRATION"], os.environ["OVERLAP"] == "yes"
   view = json.loads(gh("pr", "view", pr, "-R", REPO, "--json", "headRefName,baseRefName,isCrossRepository,state"))
   if not (view["headRefName"] in (MIRROR, RESOLVE) and view["baseRefName"] == INTEGRATION and not view["isCrossRepository"]
           and view["state"] == "OPEN"):
     sys.exit(f"::error::#{pr} isn't this repo's open sync or resolve PR: {view}")
+
+  def hold(why: str) -> int:
+    set_label(pr, HOLD, True, why)
+    print(f"::notice::#{pr} is held: {why}. Merge it by hand with a merge commit, or remove the cause.")
+    return 0
+
   why = hold_reason(has_overlap, review_of(pr, head, integration))
-  set_label(pr, HOLD, bool(why))
   if why:
-    print(f"::notice::#{pr} is held: {why}. Merge it by hand with a merge commit, or ask for a fresh review.")
-    return 0
+    return hold(why)
   result = wait_checks(pr, head)
-  if result != "pass":
-    print(f"::warning::#{pr} stays open: " + ("a required check failed" if result == "fail" else "the required checks didn't finish in 40 minutes"))
+  if result == "fail":
+    return hold("a required check failed or was canceled")
+  if result == "timeout":
+    print(f"::notice::#{pr} stays open: the required checks didn't finish in 40 minutes; the next run picks it up")
     return 0
+  why = hold_reason(has_overlap, review_of(pr, head, integration))  # a review request can land during the wait
+  if why:
+    return hold(why)
+  # nothing moved since the sync step checked it: bp-sunnypilot, and the resolve branch (a hand resolve next to the sync PR,
+  # or a push onto the job's resolve)
+  if remote_head(INTEGRATION) != integration or remote_head(RESOLVE) != os.environ["RESOLVE_HEAD"]:
+    print(f"::notice::#{pr} not merged: {INTEGRATION} or {RESOLVE} moved since this run checked them; the next run looks again")
+    return 0
+  set_label(pr, HOLD, False)
   # the job's own message: GitHub's default would add co-authors. Only the head the table describes.
   gh("pr", "merge", pr, "-R", REPO, "--merge", "--match-head-commit", head, "--subject", f"Merge sunnypilot master into {INTEGRATION} (#{pr})",
      "--body", "Merged on green by the nightly sync job (ford-op/bp-sunnypilot#76).")
