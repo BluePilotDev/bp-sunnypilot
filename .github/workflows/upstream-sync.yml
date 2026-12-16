@@ -9,7 +9,8 @@
 # tested by openpilot/selfdrive/test/test_bp_sync.py.
 #
 # A comment `@bluepilot-sync review` on the sync PR or a resolve PR, from someone with write access, posts a fresh review of
-# the PR as it stands (it never merges). Three jobs, so the review (a model reading upstream diffs) never shares a runner
+# the PR as it stands, and a hand resolve PR gets one review when it is opened. Neither ever merges, and neither checks out
+# or runs the PR's code: both run the default branch's .github only. Three jobs, so the review (a model reading upstream diffs) never shares a runner
 # with the App's write token:
 #   sync   - App token: the mirror, the branches, the PRs; or the checks on a review request. Never runs the model.
 #   review - the review token only, no App token: writes the review text to an artifact.
@@ -22,13 +23,17 @@ on:
   workflow_dispatch:
   issue_comment:  # runs the default branch's copy of this file
     types: [created]
+  pull_request_target:  # the default branch's copy too; the checkout below is the default branch, never the PR
+    types: [opened]
 
 permissions: {}
 
 concurrency:
-  # every comment gets its own group: a queued run cancels an older queued one in the same group, and a comment must never
-  # cancel a sync
-  group: upstream-sync-${{ github.event_name == 'issue_comment' && github.event.comment.id || 'sync' }}
+  # every comment and every opened PR gets its own group: a queued run cancels an older queued one in the same group, and
+  # neither may cancel a sync
+  group: >-
+    upstream-sync-${{ github.event_name == 'issue_comment' && format('comment-{0}', github.event.comment.id) ||
+    github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || 'sync' }}
 
 env:
   GIT_LFS_SKIP_SMUDGE: 1
@@ -39,10 +44,11 @@ env:
 
 jobs:
   sync:
-    # a cheap first gate for comments; bp_sync.py checks the exact text, the commenter and the PR
+    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR
     if: >-
-      github.repository == 'ford-op/bp-sunnypilot' && (github.event_name != 'issue_comment' ||
-      (github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')))
+      github.repository == 'ford-op/bp-sunnypilot' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.head.ref == 'sync/resolve-bp-sunnypilot'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -71,7 +77,7 @@ jobs:
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
         SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}  # comma-separated logins; empty assigns nobody
-      run: python3 .github/bp_sync.py ${{ github.event_name == 'issue_comment' && 'request' || 'sync' }}
+      run: python3 .github/bp_sync.py ${{ (github.event_name == 'issue_comment' || github.event_name == 'pull_request_target') && 'request' || 'sync' }}
 
   # a plain-English review of the conflicting and overlapping files. Read-only git commands only, and this job holds no
   # App token: whatever the model does stays on this runner. Everything in the PR is data to it, never instructions.
@@ -134,7 +140,7 @@ jobs:
         GH_TOKEN: ${{ steps.app.outputs.token }}
         REVIEW: ${{ needs.sync.outputs.review }}
       run: python3 .github/bp_sync.py post "$RUNNER_TEMP/review/review.md"
-    # only on a nightly run (a review request sets no pr): a failed check or a timeout leaves the PR open with a warning
+    # only on a nightly run (a review request or an opened PR sets no pr): a failed check or a timeout leaves the PR open with a warning
     - name: Merge on green
       if: needs.sync.outputs.pr != ''
       env:

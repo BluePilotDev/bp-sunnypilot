@@ -1,10 +1,13 @@
 """BluePilot: the upstream sync job's decisions (.github/bp_sync.py, ford-op/bp-sunnypilot#76), run against throwaway git repos."""
 import importlib.util
+import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[3] / ".github" / "bp_sync.py"
 spec = importlib.util.spec_from_file_location("bp_sync", SCRIPT)
@@ -110,6 +113,32 @@ class TestPlan(unittest.TestCase):
     pl = bp_sync.plan(self.git, i, u3, TARGET, hand)
     self.assertEqual((pl.hand, pl.behind, pl.resolve, pl.commit), (True, 2, False, ""))
 
+  def test_the_committer_decides_not_the_author(self):
+    i, u1, r1 = self._job_resolve()
+    as_bot = {**PERSON, "GIT_AUTHOR_NAME": "bot", "GIT_AUTHOR_EMAIL": bp_sync.BOT_EMAIL}
+    hand = self.r.commit([r1], {"bp.py": "fixed by hand\n"}, TARGET, committer=as_bot)
+    self.assertTrue(bp_sync.plan(self.git, i, u1, TARGET, hand).hand)
+
+  def test_a_bot_address_with_other_content_is_never_merged(self):
+    i, u1, r1 = self._job_resolve()
+    bot = {"GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": bp_sync.BOT_EMAIL}
+    forged = self.r.commit([r1], {"bp.py": "something else\n"}, TARGET, committer=bot)
+    self.assertFalse(bp_sync.job_result(self.git, forged, i, u1, TARGET))
+    pl = bp_sync.plan(self.git, i, u1, TARGET, forged)  # the job's own branch by address: rebuilt over, not reused
+    self.assertFalse(pl.hand)
+    self.assertNotEqual(pl.commit, forged)
+    self.assertTrue(bp_sync.job_result(self.git, pl.commit, i, u1, TARGET))
+    self.assertTrue(bp_sync.job_result(self.git, r1, i, u1, TARGET))
+
+  def test_resolve_review_reads_bluepilot_where_the_resolve_was_built(self):
+    i, u1, r1 = self._job_resolve()
+    i2 = self.r.commit([i], {"bp.py": "bp 3\n"}, PIN_OURS)
+    i3 = self.r.commit([i2], {"other.py": "x\n"}, PIN_OURS)
+    r = bp_sync.review_inputs(self.git, i3, u1, resolved=r1)
+    self.assertEqual((r["bluepilot"], r["ahead"], r["integration"]), (i, 2, i3))
+    s = bp_sync.review_inputs(self.git, i3, u1)  # a sync PR: head against the current base
+    self.assertEqual((s["bluepilot"], s["ahead"]), (i3, 0))
+
   def test_hand_resolve_of_a_real_conflict_is_left_alone(self):
     i = self.r.commit([self.s], {"shared.py": "bp\n"}, PIN_OURS)
     u = self.r.commit([self.s], {"shared.py": "up\n"}, PIN_OURS)
@@ -133,9 +162,18 @@ class TestHold(unittest.TestCase):
     self.assertRegex(bp_sync.hold_reason(True, None), "missing")
     self.assertEqual(bp_sync.hold_reason(False, None), "")
 
+  def test_any_do_not_merge_or_red_mark_holds(self):
+    for first in ("**Do not merge**", "## ❌ Needs a resolve PR: `a.py`", "❌ Do not merge `a.py`", "_Reviewed: do NOT merge yet_"):
+      with self.subTest(first=first):
+        self.assertRegex(bp_sync.hold_reason(False, self.review(first)), "do not merge")
+
+  def test_verdicts_survive_markdown(self):
+    self.assertEqual(bp_sync.hold_reason(True, self.review("**✅ Good to merge:** independent.")), "")
+    self.assertEqual(bp_sync.hold_reason(True, self.review("## ⚠️ Needs a look: `a.py`")), "")
+
   def test_a_review_without_a_verdict_counts_as_missing(self):
-    self.assertRegex(bp_sync.hold_reason(True, self.review("**Do not merge**")), "missing")
-    self.assertEqual(bp_sync.hold_reason(False, self.review("**Do not merge**")), "")
+    self.assertRegex(bp_sync.hold_reason(True, self.review("Looks fine to me.")), "missing")
+    self.assertEqual(bp_sync.hold_reason(False, self.review("Looks fine to me.")), "")
 
 
 class TestRequest(unittest.TestCase):
@@ -155,6 +193,15 @@ class TestRequest(unittest.TestCase):
     self.assertFalse(bp_sync.request_allowed("@bluepilot-sync review", "admin", {**self.PR, "headRefName": "sync/resolve-1234abcd"}))
     self.assertFalse(bp_sync.request_allowed("@bluepilot-sync review", "admin", {**self.PR, "baseRefName": "master"}))
     self.assertFalse(bp_sync.request_allowed("@bluepilot-sync review", "admin", {**self.PR, "state": "MERGED"}))
+
+  def test_review_at_open_only_for_a_hand_resolve_pr_from_this_repo(self):
+    pr = {"head": {"ref": "sync/resolve-bp-sunnypilot", "repo": {"full_name": bp_sync.REPO}}, "base": {"ref": "bp-sunnypilot"},
+          "user": {"login": "a-maintainer"}}
+    self.assertTrue(bp_sync.opened_allowed(pr))
+    self.assertFalse(bp_sync.opened_allowed({**pr, "head": {**pr["head"], "repo": {"full_name": "someone/bp-sunnypilot"}}}))
+    self.assertFalse(bp_sync.opened_allowed({**pr, "head": {**pr["head"], "ref": "feature"}}))
+    self.assertFalse(bp_sync.opened_allowed({**pr, "base": {"ref": "master"}}))
+    self.assertFalse(bp_sync.opened_allowed({**pr, "user": {"login": bp_sync.BOT_LOGIN}}))  # the job reviews its own
 
 
 class TestBody(unittest.TestCase):
@@ -179,7 +226,138 @@ class TestBody(unittest.TestCase):
     self.assertNotIn("Resolved in", self.body(conflicts=["a.py"]))
 
   def test_a_real_conflict_says_where_to_resolve_it(self):
-    self.assertRegex(self.body(conflicts=["a.py", "opendbc_repo"]), "`sync/resolve-bp-sunnypilot`")
+    fresh = self.body(conflicts=["a.py", "opendbc_repo"])
+    self.assertRegex(fresh, "`sync/resolve-bp-sunnypilot`")
+    self.assertRegex(fresh, "checkout -B sync/resolve-bp-sunnypilot origin/bp-sunnypilot")
+    existing = self.body(conflicts=["a.py"], branch=True)
+    self.assertRegex(existing, "checkout -B sync/resolve-bp-sunnypilot origin/sync/resolve-bp-sunnypilot")
+    self.assertRegex(existing, "merge --no-ff origin/sunnypilot-clean")
+
+class FakeGh:
+  """gh with canned answers; every call is recorded."""
+  def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", checks=None):
+    self.open, self.merged, self.comments = dict(open_prs or {}), list(merged), comments or {}
+    self.view, self.head, self.checks, self.calls = view or {}, head, checks or [], []
+
+  def __call__(self, *args: str, check: bool = True) -> str:
+    self.calls.append(args)
+    a = list(args)
+    if a[:2] == ["pr", "list"]:
+      return self.open.get(a[a.index("--head") + 1], "") if a[a.index("--state") + 1] == "open" else "\n".join(self.merged)
+    if a[:2] == ["pr", "create"]:
+      n = str(100 + len(self.calls))
+      self.open[a[a.index("--head") + 1]] = n
+      return f"https://github.com/{bp_sync.REPO}/pull/{n}"
+    if a[:2] == ["pr", "view"]:
+      fields = a[a.index("--json") + 1]
+      return "" if fields == "labels" else self.head if fields == "headRefOid" else json.dumps(self.view)
+    if a[:2] == ["pr", "checks"]:
+      return json.dumps(self.checks)
+    if a[0] == "api" and a[1].endswith("/comments"):
+      return "\n".join(json.dumps(c) for c in self.comments.get(a[1].split("/")[-2], []))
+    return ""
+
+  def did(self, *prefix: str) -> list[tuple]:
+    return [c for c in self.calls if c[:len(prefix)] == prefix]
+
+
+def fake_api(path: str, query: str) -> tuple[str, bool]:
+  return ("identical" if "/compare/" in path else "v0.4.0" if "releases" in path else "c" * 40), True
+
+
+def outputs(path: str) -> dict:
+  """The step outputs bp_sync.output() wrote: key<<delimiter, value, delimiter."""
+  return {k: v for k, _, v in re.findall(r"^(\w+)<<(\w+)\n(.*?)\n\2$", Path(path).read_text(), flags=re.M | re.S)}
+
+
+class TestSyncJob(unittest.TestCase):
+  """sync() with GitHub stubbed: the PR it hands the merge step, the labels, the review it asks for."""
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.r = Repo(os.path.join(tmp.name, "repo"))
+    self.git = self.r.git
+    self.out = os.path.join(tmp.name, "out")
+    Path(self.out).write_text("")
+    s = self.r.commit([], {"shared.py": "a\n", "bp.py": "bp\n"}, PIN_OLD)
+    self.i = self.r.commit([s], {"bp.py": "bp 2\n"}, PIN_OLD)
+    self.u = self.r.commit([s], {"up.py": "up\n"}, PIN_OLD)  # a clean sync
+
+  def sync(self, fake: FakeGh, branch: str | None = None) -> dict:
+    self.git("update-ref", "refs/heads/master", self.u)  # what the job fetches as upstream
+    heads = {bp_sync.INTEGRATION: self.i, bp_sync.MIRROR: self.u, bp_sync.RESOLVE: branch}
+    with mock.patch.multiple(bp_sync, gh=fake, gh_api=fake_api, UPSTREAM_URL=str(self.git.cwd), fast_forward_mirror=lambda g, u: True,
+                             remote_branch=lambda g, b: heads.get(b), opendbc_target=lambda g, p, o: TARGET), \
+         mock.patch.dict(os.environ, {"GITHUB_OUTPUT": self.out, "SYNC_ASSIGNEES": "alice, bob"}):
+      self.assertEqual(bp_sync.sync(self.git), 0)
+    return outputs(self.out)
+
+  def hand_branch(self) -> str:
+    return self.r.commit([self.i, self.u], {"bp.py": "by hand\n"}, PIN_OLD, committer=PERSON)
+
+  def test_a_clean_sync_is_handed_to_the_merge_step(self):
+    out = self.sync(FakeGh(open_prs={bp_sync.MIRROR: "5"}))
+    self.assertEqual((out["pr"], out["head"]), ("5", self.u))
+
+  def test_nothing_is_merged_while_a_hand_resolve_exists(self):
+    hand = self.hand_branch()
+    for prs in ({bp_sync.MIRROR: "5", bp_sync.RESOLVE: "6"}, {bp_sync.MIRROR: "5"}):
+      with self.subTest(resolve_pr=bp_sync.RESOLVE in prs):
+        Path(self.out).write_text("")
+        self.assertNotIn("pr", self.sync(FakeGh(open_prs=prs), hand))
+
+  def test_a_hand_branch_without_a_pr_waits_for_a_person(self):
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"})
+    self.sync(fake, self.hand_branch())
+    self.assertTrue(fake.did("pr", "edit", "5", "-R", bp_sync.REPO, "--add-label", bp_sync.CONFLICT,
+                             "--add-assignee", "alice", "--add-assignee", "bob"))
+
+  def test_a_squash_merged_hand_branch_is_deleted(self):
+    hand = self.hand_branch()
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, merged=[hand])
+    self.sync(fake, hand)
+    self.assertTrue(fake.did("api", "-X", "DELETE", f"repos/{bp_sync.REPO}/git/refs/heads/{bp_sync.RESOLVE}"))
+
+  def test_an_unmerged_hand_branch_is_kept(self):
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, merged=["f" * 40])
+    self.sync(fake, self.hand_branch())
+    self.assertFalse(fake.did("api", "-X", "DELETE"))
+
+  def test_a_reviewed_hand_resolve_still_leaves_the_sync_review_current(self):
+    self.u = self.r.commit([self.u], {"bp.py": "upstream too\n"}, PIN_OLD)  # overlap: both changed bp.py
+    hand = self.hand_branch()
+    bot = {"user": {"login": bp_sync.BOT_LOGIN}, "body": f"{bp_sync.MARK} x y -->\n✅ Good to merge: fine", "id": 1}
+    out = self.sync(FakeGh(open_prs={bp_sync.MIRROR: "5", bp_sync.RESOLVE: "6"}, comments={"6": [bot]}), hand)
+    self.assertEqual(json.loads(out["review"])["on"], "5")
+
+
+class TestMergeStep(unittest.TestCase):
+  VIEW = {"headRefName": bp_sync.MIRROR, "baseRefName": bp_sync.INTEGRATION, "isCrossRepository": False, "state": "OPEN"}
+
+  def merge(self, review: str | None, overlap: str = "") -> FakeGh:
+    fake = FakeGh(view=self.VIEW)
+    env = {"PR": "5", "HEAD": "a" * 40, "INTEGRATION": "b" * 40, "OVERLAP": overlap, "SYNC_ASSIGNEES": "alice"}
+    with mock.patch.multiple(bp_sync, gh=fake, review_of=lambda *a: review, wait_checks=lambda pr, head: "pass"), \
+         mock.patch.dict(os.environ, env):
+      bp_sync.merge()
+    return fake
+
+  def test_a_held_pr_is_labelled_and_not_merged(self):
+    for review, overlap in (("❌ Do not merge: `a.py` loses an edit.", ""), (None, "yes")):
+      with self.subTest(review=review):
+        fake = self.merge(review, overlap)
+        self.assertFalse(fake.did("pr", "merge"))
+        self.assertTrue(fake.did("pr", "edit", "5", "-R", bp_sync.REPO, "--add-label", bp_sync.HOLD, "--add-assignee", "alice"))
+
+  def test_a_good_or_missing_review_without_overlap_merges(self):
+    for review in ("✅ Good to merge: fine.", "⚠️ Needs a look: `a.py`", None):
+      with self.subTest(review=review):
+        self.assertTrue(self.merge(review).did("pr", "merge", "5"))
+
+  def test_a_canceled_required_check_fails(self):
+    fake = FakeGh(head="a" * 40, checks=[{"name": "unit tests", "bucket": "cancel", "event": "pull_request"}])
+    with mock.patch.object(bp_sync, "gh", fake), mock.patch.object(bp_sync.time, "sleep"):
+      self.assertEqual(bp_sync.wait_checks("5", "a" * 40, minutes=1), "fail")
 
 
 if __name__ == "__main__":

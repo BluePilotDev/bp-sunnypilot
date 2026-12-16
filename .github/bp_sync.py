@@ -5,9 +5,11 @@ U = sunnypilot master (fast-forwarded onto `sunnypilot-clean`), I = the `bp-sunn
 `sunnypilot-clean` into `bp-sunnypilot`. When U moves its opendbc pin, `opendbc_repo` has to point at the ford-op/opendbc
 `bp-opendbc` commit that has it: when nothing else conflicts the job builds that merge on `sync/resolve-bp-sunnypilot`
 and opens a resolve PR. A real conflict waits for a maintainer, who pushes a resolve to the same branch; the job never
-rebuilds or merges a branch that carries someone's commits. A PR the job may merge merges on green unless the review's
-first line is "Do not merge" (or the review is missing and files overlap).
-usage: bp_sync.py sync | request | review-prompt <prompt file> | finish [<review file>]   (env: see upstream-sync.yml)"""
+rebuilds or merges a branch that carries someone's commits, and merges a resolve only when its content is exactly the merge the
+job computes. A PR the job may merge merges on green unless the review says "Do not merge" (or the review is missing and files
+overlap).
+usage: bp_sync.py sync | request | review-prompt <prompt file> | post <review file> | merge   (env: see upstream-sync.yml)
+`request` serves both a review request comment and a resolve PR being opened."""
 import json
 import os
 import re
@@ -65,8 +67,25 @@ def pin_moved(git: Git, integration: str, up: str) -> bool:
   return git("rev-parse", f"{up}:opendbc_repo") != git("rev-parse", f"{base}:opendbc_repo")
 
 
+def resolved_tree(git: Git, integration: str, up: str, target: str) -> str:
+  """The tree of U merged into I with opendbc_repo at the target: what a resolve the job merges must hold, exactly."""
+  tree = merge_tree(git, integration, up)[0]
+  with tempfile.TemporaryDirectory() as tmp:
+    env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+    git("read-tree", tree, env=env)
+    git("update-index", "--cacheinfo", f"160000,{target},opendbc_repo", env=env)
+    return git("write-tree", env=env)
+
+
+def job_result(git: Git, commit: str, integration: str, up: str, target: str) -> bool:
+  """The commit holds exactly the job's merge: the only kind of resolve the job merges (who committed it doesn't matter)."""
+  return git.is_ancestor(integration, commit) and git.is_ancestor(up, commit) and \
+    git("rev-parse", f"{commit}^{{tree}}") == resolved_tree(git, integration, up, target)
+
+
 def hand_commits(git: Git, branch: str, integration: str, up: str) -> list[str]:
-  """Commits on the resolve branch that neither bp-sunnypilot nor the mirror has and the job didn't make."""
+  """Commits on the resolve branch that neither bp-sunnypilot nor the mirror has and the job didn't commit. Only decides
+  whether the job may rebuild the branch; what it merges is decided by job_result."""
   out = git("log", "--format=%H %ce", branch, "--not", integration, up)
   return [line.split()[0] for line in out.splitlines() if line.split()[1] != BOT_EMAIL]
 
@@ -87,13 +106,9 @@ def plan(git: Git, integration: str, up: str, target: str | None, branch: str | 
     return Plan(conflicts, hand=True, behind=int(git("rev-list", "--count", f"{branch}..{up}")))
   if not (target and pin_moved(git, integration, up) and set(conflicts) <= {"opendbc_repo"}):
     return Plan(conflicts)
-  if branch and git.is_ancestor(integration, branch) and git.is_ancestor(up, branch):
+  if branch and job_result(git, branch, integration, up, target):
     return Plan(conflicts, resolve=True, commit=branch)
-  with tempfile.TemporaryDirectory() as tmp:
-    env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
-    git("read-tree", tree, env=env)
-    git("update-index", "--cacheinfo", f"160000,{target},opendbc_repo", env=env)
-    tree = git("write-tree", env=env)
+  tree = resolved_tree(git, integration, up, target)
   # the previous resolve is an extra parent, so the branch only fast-forwards
   parents = ["-p", integration, "-p", up] + (["-p", branch] if branch else [])
   commit = git(*BOT, "commit-tree", tree, *parents, "-m", f"Merge sunnypilot master {up[:8]}; opendbc_repo to {OPENDBC} {target[:8]}",
@@ -107,13 +122,21 @@ def first_line(text: str) -> str:
   return next((line.strip() for line in text.splitlines() if line.strip() and not line.startswith(MARK)), "")
 
 
+def verdict(review: str) -> str:
+  """GOOD, LOOK or STOP, read leniently (markdown marks, no colon); "" for none of them. Any red mark or "do not merge" is STOP."""
+  line = first_line(review).lstrip("*_# ")
+  if line.startswith("❌") or "do not merge" in line.lower():
+    return STOP
+  return next((v for v in (GOOD, LOOK) if line.startswith(v.rstrip(":"))), "")
+
+
 def hold_reason(overlap: bool, review: str | None) -> str:
   """Why a PR the job may merge waits for a person, or "" to merge on green. review: the review of the PR's current head and
   base, None when none was posted. A review without one of the three verdicts counts as missing."""
-  line = first_line(review or "")
-  if line.startswith(STOP):
+  v = verdict(review or "")
+  if v == STOP:
     return "the review says do not merge"
-  if overlap and not line.startswith((GOOD, LOOK)):
+  if overlap and not v:
     return "the review of the files both sides changed is missing"
   return ""
 
@@ -125,6 +148,13 @@ def request_allowed(body: str, permission: str, pr: dict) -> bool:
           and pr.get("isCrossRepository") is False)
 
 
+def opened_allowed(pr: dict) -> bool:
+  """A PR opened from this repo's resolve branch into bp-sunnypilot by a person is reviewed once, at open. Only people who can
+  push here can open one from this repo's branch; the job's own resolve PRs are reviewed by the nightly run."""
+  return ((pr["head"].get("repo") or {}).get("full_name") == REPO and pr["head"]["ref"] == RESOLVE and pr["base"]["ref"] == INTEGRATION
+          and pr["user"]["login"] != BOT_LOGIN)
+
+
 def overlap(git: Git, base: str, up: str, integration: str) -> list[str]:
   """Files both sides changed since the merge base (opendbc_repo is the job's to resolve)."""
   def changed(c: str) -> set[str]:
@@ -133,12 +163,14 @@ def overlap(git: Git, base: str, up: str, integration: str) -> list[str]:
 
 
 def review_inputs(git: Git, integration: str, up: str, resolved: str = "") -> dict:
-  """What the review reads: the merge of U into I, and the resolve's result when the PR is a resolve."""
-  base = git("merge-base", integration, up)
-  conflicts = merge_tree(git, integration, up)[1]
-  both = overlap(git, base, up, integration)
-  return {"base": base, "up": up, "integration": integration, "resolved": resolved, "conflicts": conflicts,
-          "overlap": both, "files": sorted(set(conflicts) | set(both))}
+  """What the review reads: the merge of U into bp-sunnypilot, and the resolve's result when the PR is a resolve. For a resolve,
+  the BluePilot side is the bp-sunnypilot commit it was built on, so newer commits on the base aren't read as lost edits."""
+  bp = git("merge-base", resolved, integration) if resolved else integration
+  base = git("merge-base", bp, up)
+  conflicts = merge_tree(git, bp, up)[1]
+  both = overlap(git, base, up, bp)
+  return {"base": base, "up": up, "integration": integration, "bluepilot": bp, "ahead": int(git("rev-list", "--count", f"{bp}..{integration}")),
+          "resolved": resolved, "conflicts": conflicts, "overlap": both, "files": sorted(set(conflicts) | set(both))}
 
 
 def files(paths: list[str]) -> str:
@@ -165,6 +197,7 @@ class Summary:
   lib_old: str  # the library pointer before and after the move
   lib_new: str
   resolved: bool = False  # the job resolved opendbc_repo on RESOLVE
+  branch: bool = False  # RESOLVE exists
   resolve_pr: str = ""  # the open resolve PR, on the sync PR's body
   hand: bool = False  # RESOLVE carries someone's commits
   behind: int = 0
@@ -215,8 +248,8 @@ def pr_body(s: Summary) -> str:
   if others:
     point = f"git update-index --cacheinfo 160000,{s.target},opendbc_repo" if s.target else \
       f"# point opendbc_repo at the {OPENDBC} {OPENDBC_BRANCH} commit that contains {s.upstream_opendbc[:8]}"
-    how = ["", "### How to resolve", "```sh",
-           f"git fetch origin && git checkout -B {RESOLVE} origin/{INTEGRATION}",
+    how = ["", "### How to resolve", "```sh", "git fetch origin",
+           f"git checkout -B {RESOLVE} origin/{RESOLVE if s.branch else INTEGRATION}",
            f"git merge --no-ff origin/{MIRROR}  # with GIT_LFS_SKIP_SMUDGE=1", point,
            "# fix the conflicted files and git add them, then:", "git commit",
            f"git push origin {RESOLVE}  # then open a PR from it into {INTEGRATION}", "```"]
@@ -281,8 +314,14 @@ def remote_branch(git: Git, branch: str) -> str | None:
 
 def open_pr(head: str) -> str:
   """The open PR from this repo's own branch into the integration branch (never a fork's branch with the same name)."""
-  return gh("pr", "list", "-R", REPO, "--head", head, "--base", INTEGRATION, "--state", "open", "--json", "number,isCrossRepository",
+  return gh("pr", "list", "-R", REPO, "--head", head, "--base", INTEGRATION, "--state", "open", "--limit", "100", "--json", "number,isCrossRepository",
             "-q", "map(select(.isCrossRepository | not)) | .[0].number // empty")
+
+
+def merged_before(head: str) -> bool:
+  """A PR from this repo's resolve branch with exactly this head was merged (by squash too, so never an ancestor)."""
+  return head in gh("pr", "list", "-R", REPO, "--head", RESOLVE, "--base", INTEGRATION, "--state", "merged", "--limit", "100",
+                    "--json", "headRefOid,isCrossRepository", "-q", "map(select(.isCrossRepository | not)) | .[].headRefOid").split()
 
 
 def upsert_pr(head: str, title: str, body: str) -> str:
@@ -321,13 +360,13 @@ def review_of(pr: str, head: str, integration: str) -> str | None:
 
 
 def wait_checks(pr: str, head: str, minutes: int = 40) -> str:
-  """"pass", "fail" or "timeout". Skipped counts as passed, as in branch protection; canceled as still pending."""
+  """"pass", "fail" or "timeout". Skipped counts as passed, as in branch protection; canceled as failed."""
   for _ in range(minutes * 3):
     # only trust checks for the new head: right after a push the PR can still show the old one's
     if gh("pr", "view", pr, "-R", REPO, "--json", "headRefOid", "-q", ".headRefOid", check=False) == head:
       out = gh("pr", "checks", pr, "-R", REPO, "--json", "name,bucket,event", check=False)  # exits non-zero while pending
       checks = [c for c in json.loads(out or "[]") if c["name"] in REQUIRED and c["event"] == "pull_request"]
-      if any(c["bucket"] == "fail" for c in checks):
+      if any(c["bucket"] in ("fail", "cancel") for c in checks):
         return "fail"
       # a name passes only when every run with it has: GitHub refuses the merge while either copy runs
       if all(any(c["name"] == n for c in checks) and all(c["bucket"] in ("pass", "skipping") for c in checks if c["name"] == n)
@@ -392,10 +431,10 @@ def lateral_row(odbc: str, what: str) -> str:
   return f"| ⚠️ | bp-lateral | {what}, but its library `{lib[:8]}` isn't the latest release `{tag}` (`{release[:8]}`): the release job's bump PR brings it |"
 
 
-def sync() -> int:
+def sync(git: Git | None = None) -> int:
   """The nightly run: fast-forward the mirror, keep the sync PR (and the job's resolve PR) current, ask for a review, and hand
   the PR the job may merge to the merge step."""
-  git = Git(".")
+  git = git or Git(".")
   integration = remote_branch(git, INTEGRATION)
   assert integration
   git("fetch", "-q", "--no-tags", UPSTREAM_URL, "master")
@@ -403,8 +442,8 @@ def sync() -> int:
   if not fast_forward_mirror(git, up):
     return 1
   branch = remote_branch(git, RESOLVE)
-  if branch and git.is_ancestor(branch, integration) and not open_pr(RESOLVE):
-    gh("api", "-X", "DELETE", f"repos/{REPO}/git/refs/heads/{RESOLVE}")  # its PR merged, by the job or by hand
+  if branch and not open_pr(RESOLVE) and (git.is_ancestor(branch, integration) or merged_before(branch)):
+    gh("api", "-X", "DELETE", f"repos/{REPO}/git/refs/heads/{RESOLVE}")  # its PR merged, by the job or by hand (squash too)
     print(f"deleted {RESOLVE}: {INTEGRATION} has it")
     branch = None
   if git.is_ancestor(up, integration):
@@ -439,21 +478,24 @@ def sync() -> int:
   summary = Summary(up=up, base=inputs["base"], commits=git("log", "-n", "200", "--format=%h %s", f"{integration}..{up}").splitlines(),
                     total=int(git("rev-list", "--count", f"{integration}..{up}")), ready=ready, upstream_opendbc=p, lateral=lateral,
                     conflicts=pl.conflicts, target=target, overlap=inputs["overlap"], firmware=firmware, lib_old=lib_old,
-                    lib_new=lib_new, resolved=pl.resolve, hand=pl.hand, behind=pl.behind)
+                    lib_new=lib_new, resolved=pl.resolve, branch=bool(branch or pl.resolve), hand=pl.hand, behind=pl.behind)
 
   resolve_pr = open_pr(RESOLVE) if branch or pl.resolve else ""
   if pl.resolve:
     resolve_pr = upsert_pr(RESOLVE, f"sync: sunnypilot master → {INTEGRATION} (opendbc_repo resolved)",
                            pr_body(replace(summary, merge=True)))
-  elif pl.hand and resolve_pr and pl.behind:
-    note = (f"<!-- sync-behind -->\nThis hand resolve is {pl.behind} commits behind `{MIRROR}` (`{up[:8]}`). The sync job leaves it "
-            + "alone and never merges it: it stays mergeable (a merge commit), and what it lacks comes in the next sync.")
+  elif pl.hand and resolve_pr:
+    # one note on the hand resolve PR while it is behind the mirror; it goes once the PR has caught up
     old = [c["id"] for c in map(json.loads, gh("api", f"repos/{REPO}/issues/{resolve_pr}/comments", "--paginate", "-q", ".[] | @json").splitlines())
            if c["user"]["login"] == BOT_LOGIN and c["body"].startswith("<!-- sync-behind -->")]
-    if old:
+    note = (f"<!-- sync-behind -->\nThis hand resolve is {pl.behind} commits behind `{MIRROR}` (`{up[:8]}`). The sync job leaves it "
+            + "alone and never merges it: it stays mergeable (a merge commit), and what it lacks comes in the next sync.")
+    if pl.behind and old:
       gh("api", "-X", "PATCH", f"repos/{REPO}/issues/comments/{old[0]}", "-f", f"body={note}")
-    else:
+    elif pl.behind:
       gh("pr", "comment", resolve_pr, "-R", REPO, "--body", note)
+    for c in old if not pl.behind else []:
+      gh("api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{c}")
   elif resolve_pr and not pl.hand and any(c != "opendbc_repo" for c in pl.conflicts):  # not on a failed API read
     gh("pr", "edit", resolve_pr, "-R", REPO, "--body",
        f"Superseded: the job can't resolve the latest sync on its own (the sync PR says why). Resolve it by hand on `{RESOLVE}` "
@@ -461,11 +503,12 @@ def sync() -> int:
     resolve_pr = ""
   sync_pr = upsert_pr(MIRROR, f"sync: sunnypilot master → {INTEGRATION}",
                       pr_body(replace(summary, resolve_pr=resolve_pr, merge=sync_merges)))
-  set_label(sync_pr, CONFLICT, any(c != "opendbc_repo" for c in pl.conflicts))
+  # waits for a person: a real conflict, or someone's resolve branch nobody has opened a PR for
+  set_label(sync_pr, CONFLICT, any(c != "opendbc_repo" for c in pl.conflicts) or (pl.hand and not resolve_pr))
   print(f"sync PR #{sync_pr}" + (f", resolve PR #{resolve_pr}" if resolve_pr else ""))
 
-  # the PR the job may merge, and the one the review goes on
-  if pl.resolve:
+  # the PR the job may merge: its own resolve only when the content is exactly this run's merge, and never next to a hand resolve
+  if pl.resolve and job_result(git, pl.commit, integration, up, target):
     on, head = resolve_pr, pl.commit
     output(pr=on, head=head, integration=integration, overlap="yes" if inputs["overlap"] else "")
   elif sync_merges:
@@ -473,35 +516,42 @@ def sync() -> int:
     output(pr=on, head=head, integration=integration, overlap="yes" if inputs["overlap"] else "")
   else:
     on, head = sync_pr, up
-  if pl.hand and resolve_pr and branch:
-    if not bot_reviews(resolve_pr):  # a hand resolve is reviewed once, when the job first sees its PR
-      merged_up = git("merge-base", branch, up)  # the mirror commit it merged
-      output(review=json.dumps({"on": resolve_pr, "head": branch, **review_inputs(git, integration, merged_up, resolved=branch)}))
+  # one review per run: a hand resolve PR nobody reviewed yet first (the review at open normally covers it), else the PR above
+  if pl.hand and resolve_pr and branch and not bot_reviews(resolve_pr):
+    merged_up = git("merge-base", branch, up)  # the mirror commit it merged
+    output(review=json.dumps({"on": resolve_pr, "head": branch, **review_inputs(git, integration, merged_up, resolved=branch)}))
   elif (pl.conflicts or inputs["overlap"] or moved) and review_of(on, head, integration) is None:
     output(review=json.dumps({"on": on, "head": head, **review_inputs(git, integration, up, resolved=pl.commit)}))
   return 0
 
 
 def request() -> int:
-  """`@bluepilot-sync review` on the sync PR or a resolve PR: react, and hand the review job the PR as it stands now (its head
-  merged with the current base). Never merges anything. A comment from anyone else, or on another PR, does nothing."""
+  """A fresh review of a PR as it stands now (its head merged with the current base), for `@bluepilot-sync review` on the sync or
+  a resolve PR from someone with write access, or for a hand resolve PR being opened. Never merges anything. A comment from
+  anyone else, or on another PR, does nothing. Reads only the event and git: the PR's code is never checked out or run."""
   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-  comment, issue = event["comment"], event["issue"]
-  if "pull_request" not in issue or comment["body"].strip() != REQUEST:
-    print("not a review request")
-    return 0
-  num = str(issue["number"])
-  permission, _ = gh_api(f"repos/{REPO}/collaborators/{comment['user']['login']}/permission", ".permission")
-  view = json.loads(gh("pr", "view", num, "-R", REPO, "--json", "baseRefName,headRefName,isCrossRepository,state,headRefOid"))
-  if not request_allowed(comment["body"], permission, view):
-    print(f"ignored: #{num} isn't this repo's open sync or resolve PR, or {comment['user']['login']} can't write here")
-    return 0
-  gh("api", "-X", "POST", f"repos/{REPO}/issues/comments/{comment['id']}/reactions", "-f", "content=eyes")
+  if "comment" not in event:  # pull_request_target, opened
+    if not opened_allowed(event["pull_request"]):
+      print("not a hand resolve PR from this repo")
+      return 0
+    num, head_ref = str(event["pull_request"]["number"]), RESOLVE
+  else:
+    comment, issue = event["comment"], event["issue"]
+    if "pull_request" not in issue or comment["body"].strip() != REQUEST:
+      print("not a review request")
+      return 0
+    num = str(issue["number"])
+    permission, _ = gh_api(f"repos/{REPO}/collaborators/{comment['user']['login']}/permission", ".permission")
+    view = json.loads(gh("pr", "view", num, "-R", REPO, "--json", "baseRefName,headRefName,isCrossRepository,state"))
+    if not request_allowed(comment["body"], permission, view):
+      print(f"ignored: #{num} isn't this repo's open sync or resolve PR, or {comment['user']['login']} can't write here")
+      return 0
+    gh("api", "-X", "POST", f"repos/{REPO}/issues/comments/{comment['id']}/reactions", "-f", "content=eyes")
+    head_ref = view["headRefName"]
   git = Git(".")
-  integration, mirror = remote_branch(git, INTEGRATION), remote_branch(git, MIRROR)
-  head = remote_branch(git, view["headRefName"])
+  integration, mirror, head = remote_branch(git, INTEGRATION), remote_branch(git, MIRROR), remote_branch(git, head_ref)
   assert integration and mirror and head
-  resolve = view["headRefName"] == RESOLVE
+  resolve = head_ref == RESOLVE
   up = git("merge-base", head, mirror) if resolve else head  # a resolve: the mirror commit it merged
   output(review=json.dumps({"on": num, "head": head, **review_inputs(git, integration, up, resolved=head if resolve else "")}))
   return 0
@@ -510,9 +560,12 @@ def request() -> int:
 def review_prompt(path: str) -> str:
   """The review's prompt: the prompt file and the inputs the sync step handed over (REVIEW)."""
   r = json.loads(os.environ["REVIEW"])
-  lines = [Path(path).read_text(), "", "## Inputs", f"- BASE: {r['base']}", f"- UPSTREAM: {r['up']}", f"- INTEGRATION: {r['integration']}"]
+  lines = [Path(path).read_text(), "", "## Inputs", f"- BASE: {r['base']}", f"- UPSTREAM: {r['up']}", f"- INTEGRATION: {r['bluepilot']}"]
   if r["resolved"]:
     lines.append(f"- RESOLVED: {r['resolved']} (this PR is a resolve: review the resolved result)")
+  if r["ahead"]:
+    lines.append(f"- `bp-sunnypilot` is {r['ahead']} commits past INTEGRATION, the commit this resolve was built on. Those commits "
+                 + "are not part of this review: never report a change they made as a BluePilot change the resolve lost.")
   lines += [f"- Files that conflict in the plain merge: {', '.join(r['conflicts']) or 'none'}",
             "- Files to review:", *[f"  - {f}" for f in r["files"] or ["opendbc_repo"]], ""]
   return "\n".join(lines)
