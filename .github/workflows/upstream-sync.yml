@@ -103,7 +103,8 @@ jobs:
     - name: Build the review prompt
       env:
         REVIEW: ${{ needs.sync.outputs.review }}
-      run: python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md > "$RUNNER_TEMP/prompt.md"
+      # incomplete.json: the files it could not show in full; a review of those can't clear a merge
+      run: python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md "$RUNNER_TEMP/incomplete.json" > "$RUNNER_TEMP/prompt.md"
     - name: Review
       env:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -123,7 +124,9 @@ jobs:
     - uses: actions/upload-artifact@v7
       with:
         name: review
-        path: ${{ runner.temp }}/review.md
+        path: |
+          ${{ runner.temp }}/review.md
+          ${{ runner.temp }}/incomplete.json
 
   finish:
     needs: [sync, review]

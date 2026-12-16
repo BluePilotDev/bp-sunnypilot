@@ -148,8 +148,15 @@ class TestPlan(unittest.TestCase):
 
 
 class TestHold(unittest.TestCase):
-  def review(self, first: str) -> str:
-    return f"{bp_sync.MARK} {'a' * 40} {'b' * 40} -->\n{first}\n\n| | File |"
+  def review(self, first: str, incomplete: list[str] | None = None) -> str:
+    return f"{bp_sync.marker('a' * 40, 'b' * 40, incomplete or [])}\n{first}\n\n| | File |"
+
+  def test_an_incomplete_review_counts_as_missing(self):
+    good = "✅ Good to merge: independent changes."
+    self.assertRegex(bp_sync.hold_reason(True, self.review(good, ["big.py"])), "could not read")
+    self.assertEqual(bp_sync.hold_reason(False, self.review(good, ["big.py"])), "")
+    self.assertEqual(bp_sync.hold_reason(True, self.review(good)), "")
+    self.assertRegex(bp_sync.hold_reason(False, self.review("❌ Do not merge: `a.py`", ["big.py"])), "do not merge")
 
   def test_overlap_alone_does_not_hold(self):
     self.assertEqual(bp_sync.hold_reason(True, self.review("✅ Good to merge: independent changes.")), "")
@@ -458,11 +465,12 @@ class TestReviewPrompt(unittest.TestCase):
     self.i = self.r.commit([s], {"a.py": "a\nb\nbluepilot edit\n", "big.py": lines.replace("line", "bp"), "z.py": "z bp\n"}, PIN_OLD)
     self.u = self.r.commit([s], {"a.py": "upstream edit\nb\nc\n", "z.py": "z up\n"}, PIN_OLD)
 
-  def prompt(self, **caps) -> str:
+  def prompt(self, **caps) -> tuple[str, list[str]]:
     return bp_sync.review_prompt(self.r.git, "PROMPT FILE", bp_sync.review_inputs(self.r.git, self.i, self.u), **caps)
 
   def test_both_sides_of_an_overlapping_file(self):
-    text = self.prompt()
+    text, incomplete = self.prompt()
+    self.assertEqual(incomplete, [])
     self.assertTrue(text.startswith("PROMPT FILE"))
     self.assertRegex(text, r"\+upstream edit")
     self.assertRegex(text, r"\+bluepilot edit")
@@ -470,14 +478,44 @@ class TestReviewPrompt(unittest.TestCase):
 
   def test_an_oversized_diff_is_truncated_with_a_notice(self):
     r = {**bp_sync.review_inputs(self.r.git, self.i, self.u), "files": ["big.py"]}
-    text = bp_sync.review_prompt(self.r.git, "P", r, max_lines=20)
+    text, incomplete = bp_sync.review_prompt(self.r.git, "P", r, max_lines=20)
+    self.assertEqual(incomplete, ["big.py"])
     self.assertRegex(text, r"truncated, \d+ more lines")
     self.assertNotRegex(text, "bp 99")
 
   def test_a_file_dropped_for_size_is_listed(self):
-    text = self.prompt(max_bytes=1500)
+    text, incomplete = self.prompt(max_bytes=1500)
+    self.assertEqual(incomplete, ["z.py"])
     self.assertRegex(text, "(?s)Not shown: too large.*`z.py`")
     self.assertNotRegex(text, r"\+z up")
+
+
+class TestPost(unittest.TestCase):
+  REVIEW = {"on": "5", "head": "a" * 40, "integration": "b" * 40}
+
+  def post(self, incomplete: list[str] | None) -> str:
+    """The comment post() writes for a review whose prompt left out the given files (None: no flag file at all)."""
+    with tempfile.TemporaryDirectory() as tmp:
+      Path(tmp, "review.md").write_text("✅ Good to merge: fine.\n")
+      if incomplete is not None:
+        Path(tmp, "incomplete.json").write_text(json.dumps(incomplete))
+      fake = FakeGh()
+      with mock.patch.object(bp_sync, "gh", fake), mock.patch.dict(os.environ, {"REVIEW": json.dumps(self.REVIEW)}):
+        bp_sync.post(os.path.join(tmp, "review.md"))
+    return fake.did("pr", "comment", "5")[0][-1]
+
+  def test_an_incomplete_review_says_so_and_cannot_clear_a_merge(self):
+    body = self.post(["big.py"])
+    self.assertRegex(body, "Some diffs were too large to review in full: `big.py`")
+    self.assertRegex(bp_sync.hold_reason(True, body), "could not read")
+
+  def test_a_complete_review_clears_it(self):
+    body = self.post([])
+    self.assertNotRegex(body, "too large")
+    self.assertEqual(bp_sync.hold_reason(True, body), "")
+
+  def test_no_flag_file_counts_as_incomplete(self):
+    self.assertRegex(bp_sync.hold_reason(True, self.post(None)), "could not read")
 
 
 if __name__ == "__main__":
