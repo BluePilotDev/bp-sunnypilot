@@ -9,6 +9,7 @@
 # if `sunnypilot-clean` is not a fast-forward of upstream it stops and opens an issue. The logic is in .github/bp_sync.py,
 # tested by openpilot/selfdrive/test/test_bp_sync.py.
 #
+# The review model gets no tools: bp_sync.py hands it every diff it reads.
 # A comment `@bluepilot-sync review` on the sync PR or a resolve PR, from someone with write access, posts a fresh review of
 # the PR as it stands, and a hand resolve PR gets one review when it is opened. Neither ever merges, and neither checks out
 # or runs the PR's code: both run the default branch's .github only. Three jobs, so the review (a model reading upstream diffs) never shares a runner
@@ -81,8 +82,8 @@ jobs:
         SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}  # comma-separated logins; empty assigns nobody
       run: python3 .github/bp_sync.py ${{ (github.event_name == 'issue_comment' || github.event_name == 'pull_request_target') && 'request' || 'sync' }}
 
-  # a plain-English review of the conflicting and overlapping files. Read-only git commands only, and this job holds no
-  # App token: whatever the model does stays on this runner. Everything in the PR is data to it, never instructions.
+  # a plain-English review of the conflicting and overlapping files. The model gets no tools, only a prompt with the diffs,
+  # and this job holds no App token. Everything in the PR is data to it, never instructions.
   review:
     needs: sync
     if: ${{ !cancelled() && needs.sync.outputs.review != '' }}
@@ -97,21 +98,25 @@ jobs:
         filter: blob:none
         sparse-checkout: .github
         persist-credentials: false
+    # the whole input is built here, before the token is in the environment: the diffs and commits of each file, capped in
+    # size (the blobless checkout fetches the file contents it needs)
+    - name: Build the review prompt
+      env:
+        REVIEW: ${{ needs.sync.outputs.review }}
+      run: python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md > "$RUNNER_TEMP/prompt.md"
     - name: Review
       env:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        REVIEW: ${{ needs.sync.outputs.review }}
       run: |
         set -euo pipefail
-        python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md > "$RUNNER_TEMP/prompt.md"
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
         npm install -g --silent @anthropic-ai/claude-code
-        # --no-index would let git diff read any file on the runner
-        claude -p "$(cat "$RUNNER_TEMP/prompt.md")" --max-turns 40 \
-          --allowedTools "Bash(git diff:*),Bash(git log:*),Bash(git show:*)" --disallowedTools "Bash(git diff --no-index:*)" \
-          < /dev/null > "$RUNNER_TEMP/review.md"
+        # no tools at all (--tools "" is "none") and no MCP servers: the model reads only the prompt, so nothing can reach the
+        # token in this process's environment. The prompt goes in on stdin: it can be larger than an argument may be.
+        claude -p --strict-mcp-config --max-turns 2 --tools "" < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/review.md"
         [ -s "$RUNNER_TEMP/review.md" ] || { echo "::error::the review came back empty"; exit 1; }
         # the text leaves this job and gets posted: never with the review token in it
-        if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review.md"; then
+        if grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review.md"; then
           echo "::error::the review holds the review token; not posting it"
           exit 1
         fi

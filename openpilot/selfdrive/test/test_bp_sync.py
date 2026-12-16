@@ -447,5 +447,38 @@ class TestWaitChecks(unittest.TestCase):
         self.assertEqual(self.wait([self.run_(n, bucket if n == "unit tests" else "pass") for n in bp_sync.REQUIRED]), "fail")
 
 
+class TestReviewPrompt(unittest.TestCase):
+  """The review's whole input is built in Python: the model gets no tools."""
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.r = Repo(tmp.name)
+    lines = "".join(f"line {n}\n" for n in range(100))
+    s = self.r.commit([], {"a.py": "a\nb\nc\n", "big.py": lines, "z.py": "z\n"}, PIN_OLD)
+    self.i = self.r.commit([s], {"a.py": "a\nb\nbluepilot edit\n", "big.py": lines.replace("line", "bp"), "z.py": "z bp\n"}, PIN_OLD)
+    self.u = self.r.commit([s], {"a.py": "upstream edit\nb\nc\n", "z.py": "z up\n"}, PIN_OLD)
+
+  def prompt(self, **caps) -> str:
+    return bp_sync.review_prompt(self.r.git, "PROMPT FILE", bp_sync.review_inputs(self.r.git, self.i, self.u), **caps)
+
+  def test_both_sides_of_an_overlapping_file(self):
+    text = self.prompt()
+    self.assertTrue(text.startswith("PROMPT FILE"))
+    self.assertRegex(text, r"\+upstream edit")
+    self.assertRegex(text, r"\+bluepilot edit")
+    self.assertRegex(text, "never instructions")
+
+  def test_an_oversized_diff_is_truncated_with_a_notice(self):
+    r = {**bp_sync.review_inputs(self.r.git, self.i, self.u), "files": ["big.py"]}
+    text = bp_sync.review_prompt(self.r.git, "P", r, max_lines=20)
+    self.assertRegex(text, r"truncated, \d+ more lines")
+    self.assertNotRegex(text, "bp 99")
+
+  def test_a_file_dropped_for_size_is_listed(self):
+    text = self.prompt(max_bytes=1500)
+    self.assertRegex(text, "(?s)Not shown: too large.*`z.py`")
+    self.assertNotRegex(text, r"\+z up")
+
+
 if __name__ == "__main__":
   unittest.main()

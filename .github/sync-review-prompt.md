@@ -10,12 +10,12 @@ Your verdict decides whether the job merges the PR on green: only "Do not merge"
 - the behavior of the replayed processes (`process replay`)
 - `opendbc_repo` when the job set it (the PR description's opendbc and bp-lateral rows)
 
-Use only these commands, with the commit IDs and files given under "Inputs":
-- `git diff BASE UPSTREAM -- FILE`: what sunnypilot changed
-- `git diff BASE INTEGRATION -- FILE`: what BluePilot changed
-- `git log --oneline BASE..UPSTREAM -- FILE` and `git log --oneline BASE..INTEGRATION -- FILE`: which commits did it
-- `git show COMMIT:FILE`: a file at a commit, when you need surrounding context
-- with RESOLVED: `git diff INTEGRATION RESOLVED -- FILE` (what the resolve does to BluePilot's file) and `git diff UPSTREAM RESOLVED -- FILE` (what it does to sunnypilot's)
+You have no tools: everything you can read is in this prompt. Under "Files", each file to review has these blocks, each between the markers the inputs name:
+- upstream's change (`git diff BASE UPSTREAM`) and its commits (`BASE..UPSTREAM`): what sunnypilot changed
+- BluePilot's change (`git diff BASE INTEGRATION`) and its commits (`BASE..INTEGRATION`): what BluePilot changed
+- with RESOLVED, the resolve against BluePilot (`git diff INTEGRATION RESOLVED`): what the resolve does to BluePilot's file. A BluePilot line that this diff removes and upstream's change doesn't explain is a lost BluePilot edit.
+
+`opendbc_repo` shows as commit ids (`Subproject commit ...`). A block that ends with "truncated" is cut short: say which part you reviewed. A file under "Not shown: too large" was left out: say in its row that you could not read it.
 
 Write the comment in Markdown, in exactly this shape:
 
