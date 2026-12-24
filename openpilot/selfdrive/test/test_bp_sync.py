@@ -43,6 +43,7 @@ class Repo:
 class TestOwner(unittest.TestCase):
   """BluePilotDev/bluepilot#816: opendbc is looked up under this repo's owner, before and after both repos move."""
   def test_opendbc_follows_the_repo_owner(self):
+    assert spec and spec.loader
     for owner in ("ford-op", "BluePilotDev"):
       with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": f"{owner}/bp-sunnypilot"}):
         m = importlib.util.module_from_spec(spec)
