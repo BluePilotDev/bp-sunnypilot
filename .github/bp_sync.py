@@ -88,7 +88,7 @@ def hand_commits(git: Git, branch: str, integration: str, up: str) -> list[str]:
   """Commits on the resolve branch that neither bp-sunnypilot nor the mirror has and the job didn't commit. Only decides
   whether the job may rebuild the branch; what it merges is decided by job_result."""
   out = git("log", "--format=%H %ce", branch, "--not", integration, up)
-  return [line.split()[0] for line in out.splitlines() if line.split()[1] != BOT_EMAIL]
+  return [line.split()[0] for line in out.splitlines() if not line.endswith(" " + BOT_EMAIL)]  # the committer email can be empty
 
 
 @dataclass
