@@ -555,7 +555,7 @@ class TestOpendbcPin(unittest.TestCase):
     resolved = self.r.commit([i, u], {"shared.py": "both\n"}, pin, committer=committer)
     text, _ = bp_sync.review_prompt(self.r.git, "P", bp_sync.review_inputs(self.r.git, i, u, resolved=resolved))
     inputs = text.split("## Inputs")[1].split("## Files")[0]
-    self.assertIn("+both", text)  # the prompt is built whatever the answers are
+    self.assertTrue("+both" in text)  # the prompt is built whatever the answers are
     return re.findall(r"^- opendbc_repo: .*(?:is on|sunnypilot's pin|previous BluePilot pin).*: (\w+)$", inputs, flags=re.M)
 
   def test_a_right_pin_gets_three_yes(self):
