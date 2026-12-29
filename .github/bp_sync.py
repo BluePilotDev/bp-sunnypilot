@@ -176,10 +176,11 @@ def fetch_opendbc(git: Git) -> None:
   git("fetch", "-q", "--no-tags", "--filter=blob:none", f"https://github.com/{OPENDBC}.git", OPENDBC_BRANCH)
 
 
-def pin_facts(git: Git, bp: str, up: str, resolved: str) -> list[str]:
-  """Whether the opendbc_repo pin a person chose is right, as lines for the review's inputs; none when the resolve keeps the pin."""
+def pin_facts(git: Git, base: str, bp: str, up: str, resolved: str) -> list[str]:
+  """Whether the opendbc_repo pin a person chose is right, as lines for the review's inputs; none when the resolve keeps the pin and
+  sunnypilot didn't move its own."""
   ours, theirs, pin = (git("ls-tree", "--object-only", c, "opendbc_repo") for c in (bp, up, resolved))
-  if pin == ours:
+  if pin == ours and theirs == git("ls-tree", "--object-only", base, "opendbc_repo"):
     return []
   on = has_theirs = has_ours = "unknown"
   try:
@@ -203,7 +204,7 @@ def review_inputs(git: Git, integration: str, up: str, resolved: str = "") -> di
   conflicts = merge_tree(git, bp, up)[1]
   both = overlap(git, base, up, bp)
   # the job's own resolve is right by construction: only a person's pin is tested
-  pin = pin_facts(git, bp, up, resolved) if resolved and hand_commits(git, resolved, integration, up) else []
+  pin = pin_facts(git, base, bp, up, resolved) if resolved and hand_commits(git, resolved, integration, up) else []
   return {"base": base, "up": up, "integration": integration, "bluepilot": bp, "ahead": int(git("rev-list", "--count", f"{bp}..{integration}")),
           "resolved": resolved, "pin": pin, "conflicts": conflicts, "overlap": both, "files": sorted(set(conflicts) | set(both))}
 

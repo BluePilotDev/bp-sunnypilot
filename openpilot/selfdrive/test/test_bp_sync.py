@@ -545,6 +545,7 @@ class TestOpendbcPin(unittest.TestCase):
     self.good = odbc.commit([self.early, self.theirs], {}, PIN_OLD)
     odbc.git("update-ref", "refs/heads/master", self.unmerged)
     odbc.git("update-ref", f"refs/heads/{bp_sync.OPENDBC_BRANCH}", odbc.commit([self.good], {"bp.py": "3\n"}, PIN_OLD))
+    self.old = old
     self.base = self.r.commit([], {"shared.py": "a\n"}, old)
 
   def answers(self, pin: str, theirs: str = "", committer: dict | None = PERSON) -> list[str]:
@@ -577,7 +578,10 @@ class TestOpendbcPin(unittest.TestCase):
     self.assertEqual(self.answers(self.good), ["unknown", "unknown", "unknown"])
 
   def test_a_resolve_that_keeps_the_pin_gets_no_lines(self):
-    self.assertEqual(self.answers(self.ours), [])
+    self.assertEqual(self.answers(self.ours, theirs=self.old), [])
+
+  def test_a_kept_pin_is_tested_when_sunnypilot_moved_its_pin(self):
+    self.assertEqual(self.answers(self.ours), ["yes", "no", "yes"])
 
   def test_the_jobs_own_resolve_gets_no_lines(self):
     bot = {"GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": bp_sync.BOT_EMAIL}
